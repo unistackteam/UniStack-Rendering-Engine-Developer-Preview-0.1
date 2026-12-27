@@ -1,0 +1,27 @@
+type EngineConfig struct {
+    width: int;
+    height: int;
+    h_step: int;
+    v_step: int;
+    scroll_step: int;
+    scrollbar_width: int;
+    font_family: str;
+    font_size: int;
+    default_file: str;
+    base_dir: str;
+}
+
+def engine_config() -> EngineConfig {
+    return EngineConfig {
+        width: 800,
+        height: 600,
+        h_step: 13,
+        v_step: 18,
+        scroll_step: 100,
+        scrollbar_width: 8,
+        font_family: "Arial",
+        font_size: 16,
+        default_file: "index.html",
+        base_dir: "."
+    };
+}

@@ -1,0 +1,525 @@
+import "constants.us";
+import "parser.us";
+import "css.us";
+
+type DrawCmd struct {
+    kind: int;
+    left: int;
+    top: int;
+    right: int;
+    bottom: int;
+    color: str;
+    text: str;
+    font_family: str;
+    font_size: int;
+    font_weight: str;
+    font_style: str;
+    src: str;
+    href: str;
+    outline: str;
+    outline_width: int;
+    radius: int;
+    is_button: bool;
+    is_border: bool;
+}
+
+type LayoutBox struct {
+    node: Node;
+    style: map;
+    x: int;
+    y: int;
+    width: int;
+    height: int;
+    content_x: int;
+    content_y: int;
+    pad_t: int;
+    pad_r: int;
+    pad_b: int;
+    pad_l: int;
+    children: list;
+    display_list: list;
+    rtl: bool;
+}
+
+def map_get_str(m: map, key: str, fallback: str) -> str {
+    if map_has(m, key) {
+        local raw: str = map_get(m, key);
+        return raw;
+    }
+    return fallback;
+}
+
+def layout_parse_int(raw: str, fallback: int) -> int {
+    local s: str = trim_ws(raw);
+    local n: int = utf8_length(s);
+    local i: int = 0;
+    local sign: int = 1;
+    local num: int = 0;
+    local found: bool = false;
+
+    if i < n && char_at(s, i) == 45 {
+        sign = -1;
+        i = i + 1;
+    }
+
+    while i < n {
+        local c: int = char_at(s, i);
+        if c >= 48 && c <= 57 {
+            num = num * 10 + (c - 48);
+            found = true;
+        } else if c == 46 {
+            break;
+        } else if found {
+            break;
+        }
+        i = i + 1;
+    }
+
+    if !found {
+        return fallback;
+    }
+    return num * sign;
+}
+
+def layout_parse_length(raw: str, ref_size: int, fallback: int) -> int {
+    local s: str = trim_ws(to_lower_ascii(raw));
+    local n: int = utf8_length(s);
+    if n == 0 || s == "auto" || s == "none" {
+        return fallback;
+    }
+    if char_at(s, n - 1) == 37 {
+        local pct: int = layout_parse_int(slice(s, 0, n - 1), 0);
+        return (ref_size * pct) / 100;
+    }
+    return layout_parse_int(s, fallback);
+}
+
+def layout_split_tokens(raw: str) -> list {
+    local out: list = list_new();
+    local n: int = utf8_length(raw);
+    local i: int = 0;
+    local cur: str = "";
+
+    while i < n {
+        local c: int = char_at(raw, i);
+        if is_ws_code(c) {
+            if utf8_length(cur) > 0 {
+                push(out, cur);
+                cur = "";
+            }
+        } else {
+            cur = concat(cur, slice(raw, i, 1));
+        }
+        i = i + 1;
+    }
+    if utf8_length(cur) > 0 {
+        push(out, cur);
+    }
+    return out;
+}
+
+def layout_parse_box4(raw: str, ref_size: int) -> list {
+    local parts: list = layout_split_tokens(raw);
+    local p_len: int = list_length(parts);
+    local out: list = list_new();
+
+    if p_len == 0 {
+        push(out, 0);
+        push(out, 0);
+        push(out, 0);
+        push(out, 0);
+        return out;
+    }
+
+    local v0: int = layout_parse_length(get(parts, 0), ref_size, 0);
+    if p_len == 1 {
+        push(out, v0);
+        push(out, v0);
+        push(out, v0);
+        push(out, v0);
+        return out;
+    }
+
+    local v1: int = layout_parse_length(get(parts, 1), ref_size, 0);
+    if p_len == 2 {
+        push(out, v0);
+        push(out, v1);
+        push(out, v0);
+        push(out, v1);
+        return out;
+    }
+
+    local v2: int = layout_parse_length(get(parts, 2), ref_size, 0);
+    if p_len == 3 {
+        push(out, v0);
+        push(out, v1);
+        push(out, v2);
+        push(out, v1);
+        return out;
+    }
+
+    local v3: int = layout_parse_length(get(parts, 3), ref_size, 0);
+    push(out, v0);
+    push(out, v1);
+    push(out, v2);
+    push(out, v3);
+    return out;
+}
+
+def layout_style_get(st: map, key: str, fallback: str) -> str {
+    return map_get_str(st, key, fallback);
+}
+
+def layout_link_href(node: Node) -> str {
+    if node.kind == 2 && map_has(node.attributes, "href") {
+        local h: str = map_get_str(node.attributes, "href", "");
+        return h;
+    }
+    return "";
+}
+
+def layout_normalize_weight(raw: str) -> str {
+    local w: str = to_lower_ascii(trim_ws(raw));
+    if w == "bold" || w == "bolder" || w == "700" || w == "800" || w == "900" {
+        return "bold";
+    }
+    return "normal";
+}
+
+def layout_normalize_style(raw: str) -> str {
+    local s: str = to_lower_ascii(trim_ws(raw));
+    if s == "italic" || s == "oblique" {
+        return "italic";
+    }
+    return "roman";
+}
+
+def layout_estimate_char_w(font_size: int, weight: str) -> int {
+    local w: int = (font_size * 55) / 100;
+    if w < 5 {
+        w = 5;
+    }
+    if weight == "bold" {
+        w = w + 1;
+    }
+    return w;
+}
+
+def new_layout_box(node: Node, style_map: map, x: int, y: int, width: int, rtl: bool) -> LayoutBox {
+    local pads: list = layout_parse_box4(layout_style_get(style_map, "padding", "0"), width);
+    local pt: int = get(pads, 0);
+    local pr: int = get(pads, 1);
+    local pb: int = get(pads, 2);
+    local pl: int = get(pads, 3);
+
+    return LayoutBox {
+        node: node,
+        style: style_map,
+        x: x,
+        y: y,
+        width: width,
+        height: 0,
+        content_x: x + pl,
+        content_y: y + pt,
+        pad_t: pt,
+        pad_r: pr,
+        pad_b: pb,
+        pad_l: pl,
+        children: list_new(),
+        display_list: list_new(),
+        rtl: rtl
+    };
+}
+
+def layout_shift_box(box: LayoutBox, dx: int, dy: int) -> void {
+    box.x = box.x + dx;
+    box.y = box.y + dy;
+    box.content_x = box.content_x + dx;
+    box.content_y = box.content_y + dy;
+
+    local i: int = 0;
+    local dn: int = list_length(box.display_list);
+    while i < dn {
+        local cmd: DrawCmd = get(box.display_list, i);
+        cmd.left = cmd.left + dx;
+        cmd.right = cmd.right + dx;
+        cmd.top = cmd.top + dy;
+        cmd.bottom = cmd.bottom + dy;
+        i = i + 1;
+    }
+
+    local c: int = 0;
+    local cn: int = list_length(box.children);
+    while c < cn {
+        layout_shift_box(get(box.children, c), dx, dy);
+        c = c + 1;
+    }
+}
+
+def layout_flex_children(box: LayoutBox, content_w: int) -> int {
+    local cfg: EngineConfig = engine_config();
+    local dir: str = to_lower_ascii(trim_ws(layout_style_get(box.style, "flex-direction", "row")));
+    local gap_box: list = layout_parse_box4(layout_style_get(box.style, "gap", "0"), content_w);
+    local gap_x: int = get(gap_box, 1);
+    local gap_y: int = get(gap_box, 0);
+    local n: int = list_length(box.children);
+
+    if dir == "column" || dir == "column-reverse" {
+        local cur_y: int = box.content_y;
+        local i: int = 0;
+        while i < n {
+            local ch: LayoutBox = get(box.children, i);
+            layout_shift_box(ch, box.content_x - ch.x, cur_y - ch.y);
+            cur_y = cur_y + ch.height + gap_y;
+            i = i + 1;
+        }
+        if n > 0 {
+            cur_y = cur_y - gap_y;
+        }
+        return cur_y - box.content_y;
+    }
+
+    local total_w: int = 0;
+    local max_h: int = 0;
+    local i: int = 0;
+    while i < n {
+        local ch: LayoutBox = get(box.children, i);
+        total_w = total_w + ch.width;
+        if ch.height > max_h {
+            max_h = ch.height;
+        }
+        i = i + 1;
+    }
+
+    local cur_x: int = box.content_x;
+    local eff_gap: int = gap_x;
+    local justify: str = to_lower_ascii(trim_ws(layout_style_get(box.style, "justify-content", "flex-start")));
+    if justify == "space-between" && n > 1 {
+        local rem: int = content_w - total_w;
+        if rem > 0 {
+            eff_gap = rem / (n - 1);
+        }
+    } else if justify == "center" {
+        local span: int = total_w + eff_gap * (n - 1);
+        if span < content_w {
+            cur_x = box.content_x + (content_w - span) / 2;
+        }
+    } else if justify == "flex-end" {
+        local span: int = total_w + eff_gap * (n - 1);
+        if span < content_w {
+            cur_x = box.content_x + (content_w - span);
+        }
+    }
+
+    i = 0;
+    while i < n {
+        local ch: LayoutBox = get(box.children, i);
+        layout_shift_box(ch, cur_x - ch.x, box.content_y - ch.y);
+        cur_x = cur_x + ch.width + eff_gap;
+        i = i + 1;
+    }
+
+    if max_h == 0 && n > 0 {
+        max_h = cfg.v_step;
+    }
+    return max_h;
+}
+
+def layout_grid_children(box: LayoutBox, content_w: int) -> int {
+    local n: int = list_length(box.children);
+    if n == 0 {
+        return 0;
+    }
+    local cols: int = layout_parse_int(layout_style_get(box.style, "grid-template-columns", "1"), 1);
+    if cols < 1 {
+        cols = 1;
+    }
+    local gap_box: list = layout_parse_box4(layout_style_get(box.style, "gap", "0"), content_w);
+    local gap_x: int = get(gap_box, 1);
+    local gap_y: int = get(gap_box, 0);
+    local cell_w: int = (content_w - gap_x * (cols - 1)) / cols;
+    if cell_w < 1 {
+        cell_w = 1;
+    }
+
+    local row_h: int = 0;
+    local cur_y: int = box.content_y;
+    local i: int = 0;
+    while i < n {
+        local col: int = i % cols;
+        if col == 0 && i > 0 {
+            cur_y = cur_y + row_h + gap_y;
+            row_h = 0;
+        }
+        local ch: LayoutBox = get(box.children, i);
+        local target_x: int = box.content_x + col * (cell_w + gap_x);
+        layout_shift_box(ch, target_x - ch.x, cur_y - ch.y);
+        if ch.height > row_h {
+            row_h = ch.height;
+        }
+        i = i + 1;
+    }
+    return (cur_y - box.content_y) + row_h;
+}
+
+def layout_node(node: Node, css_rules: list, x: int, y: int, width: int, rtl: bool, parent_style: map) -> LayoutBox {
+    local cfg: EngineConfig = engine_config();
+    local st: map = map_new();
+    if node.kind == 2 {
+        st = css_compute_style(node, css_rules);
+    }
+    css_inherit(st, parent_style);
+
+    local box: LayoutBox = new_layout_box(node, st, x, y, width, rtl);
+    local display: str = to_lower_ascii(trim_ws(layout_style_get(st, "display", ua_display_for_tag(node.tag))));
+    if display == "none" {
+        box.height = 0;
+        return box;
+    }
+
+    local declared_w: int = layout_parse_length(layout_style_get(st, "width", "auto"), width, -1);
+    if declared_w >= 0 {
+        box.width = declared_w;
+    }
+
+    local inner_w: int = box.width - box.pad_l - box.pad_r;
+    if inner_w < 1 {
+        inner_w = 1;
+    }
+
+    if node.kind == 1 {
+        local txt: str = trim_ws(node.text);
+        if utf8_length(txt) > 0 {
+            local f_size: int = layout_parse_length(layout_style_get(st, "font-size", "16px"), cfg.font_size, cfg.font_size);
+            if f_size < 1 {
+                f_size = cfg.font_size;
+            }
+            local f_weight: str = layout_normalize_weight(layout_style_get(st, "font-weight", "normal"));
+            local f_style: str = layout_normalize_style(layout_style_get(st, "font-style", "normal"));
+            local f_family: str = layout_style_get(st, "font-family", cfg.font_family);
+            local color: str = layout_style_get(st, "color", "black");
+            local char_w: int = layout_estimate_char_w(f_size, f_weight);
+            local line_h: int = (f_size * 125) / 100;
+            if line_h < cfg.v_step {
+                line_h = cfg.v_step;
+            }
+            local text_w: int = utf8_length(txt) * char_w;
+
+            push(box.display_list, DrawCmd {
+                kind: 2,
+                left: box.content_x,
+                top: box.content_y,
+                right: box.content_x + text_w,
+                bottom: box.content_y + line_h,
+                color: color,
+                text: txt,
+                font_family: f_family,
+                font_size: f_size,
+                font_weight: f_weight,
+                font_style: f_style,
+                src: "",
+                href: "",
+                outline: "",
+                outline_width: 0,
+                radius: 0,
+                is_button: false,
+                is_border: false
+            });
+            box.height = box.pad_t + line_h + box.pad_b;
+        }
+        return box;
+    }
+
+    local tag_norm: str = to_lower_ascii(trim_ws(node.tag));
+    if tag_norm == "style" || tag_norm == "script" || tag_norm == "head" {
+        box.height = 0;
+        return box;
+    }
+
+    if tag_norm == "img" && map_has(node.attributes, "src") {
+        local iw: int = layout_parse_length(layout_style_get(st, "width", "24"), inner_w, 24);
+        local ih: int = layout_parse_length(layout_style_get(st, "height", "24"), inner_w, 24);
+        if iw < 1 { iw = 1; }
+        if ih < 1 { ih = 1; }
+        local img_src: str = map_get_str(node.attributes, "src", "");
+        local img_href: str = layout_link_href(node);
+        push(box.display_list, DrawCmd {
+            kind: 3,
+            left: box.content_x,
+            top: box.content_y,
+            right: box.content_x + iw,
+            bottom: box.content_y + ih,
+            color: "",
+            text: "",
+            font_family: "",
+            font_size: 0,
+            font_weight: "",
+            font_style: "",
+            src: img_src,
+            href: img_href,
+            outline: "",
+            outline_width: 0,
+            radius: 0,
+            is_button: false,
+            is_border: false
+        });
+        box.height = box.pad_t + ih + box.pad_b;
+        return box;
+    }
+
+    local cur_y: int = box.content_y;
+    local i: int = 0;
+    local n_ch: int = list_length(node.children);
+
+    local child_w: int = inner_w;
+    local gaps: list = layout_parse_box4(layout_style_get(st, "gap", "0"), inner_w);
+    local gap_w: int = get(gaps, 1);
+    local count: int = 0;
+    if display == "grid" {
+        count = layout_parse_int(layout_style_get(st, "grid-template-columns", "1"), 1);
+    } else if display == "flex" || display == "inline-flex" {
+        if layout_style_get(st, "flex-direction", "row") == "row" {
+            local k: int = 0;
+            while k < n_ch {
+                local kid: Node = get(node.children, k);
+                if kid.kind == 2 {
+                    count = count + 1;
+                } else if utf8_length(trim_ws(kid.text)) > 0 {
+                    count = count + 1;
+                }
+                k = k + 1;
+            }
+        }
+    }
+    if count > 1 {
+        child_w = (inner_w - gap_w * (count - 1)) / count;
+    }
+    while i < n_ch {
+        local ch_node: Node = get(node.children, i);
+        if ch_node.kind == 1 {
+            if utf8_length(trim_ws(ch_node.text)) == 0 {
+                i = i + 1;
+                continue;
+            }
+        }
+        local ch_box: LayoutBox = layout_node(ch_node, css_rules, box.content_x, cur_y, child_w, rtl, st);
+        push(box.children, ch_box);
+        cur_y = cur_y + ch_box.height;
+        i = i + 1;
+    }
+
+    local content_h: int = cur_y - box.content_y;
+    if display == "flex" || display == "inline-flex" {
+        content_h = layout_flex_children(box, inner_w);
+    } else if display == "grid" {
+        content_h = layout_grid_children(box, inner_w);
+    }
+
+    local declared_h: int = layout_parse_length(layout_style_get(st, "height", "auto"), cfg.height, -1);
+    if declared_h >= 0 {
+        content_h = declared_h;
+    }
+
+    box.height = box.pad_t + content_h + box.pad_b;
+    return box;
+}

@@ -1,0 +1,132 @@
+import "constants.us";
+import "parser.us";
+import "css.us";
+import "layout.us";
+
+def graphics_paint_box(box: LayoutBox, cmds: list, borders: list) -> void {
+    local bg: str = layout_style_get(box.style, "background-color", "transparent");
+    local b_width: int = layout_parse_int(layout_style_get(box.style, "border-width", "0"), 0);
+    local b_color: str = layout_style_get(box.style, "border-color", "transparent");
+    local radius: int = layout_parse_int(layout_style_get(box.style, "border-radius", "0"), 0);
+    local is_btn: bool = box.node.kind == 2 && to_lower_ascii(trim_ws(box.node.tag)) == "button";
+
+    if bg != "transparent" || b_width > 0 {
+        push(cmds, DrawCmd {
+            kind: 1,
+            left: box.x,
+            top: box.y,
+            right: box.x + box.width,
+            bottom: box.y + box.height,
+            color: bg,
+            text: "",
+            font_family: "",
+            font_size: 0,
+            font_weight: "",
+            font_style: "",
+            src: "",
+            href: layout_link_href(box.node),
+            outline: b_color,
+            outline_width: b_width,
+            radius: radius,
+            is_button: is_btn,
+            is_border: false
+        });
+    }
+
+    local i: int = 0;
+    local dn: int = list_length(box.display_list);
+    while i < dn {
+        local cmd: DrawCmd = get(box.display_list, i);
+        if cmd.is_border {
+            push(borders, cmd);
+        } else {
+            push(cmds, cmd);
+        }
+        i = i + 1;
+    }
+
+    local c: int = 0;
+    local cn: int = list_length(box.children);
+    while c < cn {
+        graphics_paint_box(get(box.children, c), cmds, borders);
+        c = c + 1;
+    }
+}
+
+def build_display_list(root_box: LayoutBox) -> list {
+    local cmds: list = list_new();
+    local borders: list = list_new();
+    graphics_paint_box(root_box, cmds, borders);
+
+    local i: int = 0;
+    local bn: int = list_length(borders);
+    while i < bn {
+        push(cmds, get(borders, i));
+        i = i + 1;
+    }
+    return cmds;
+}
+
+def compute_document_height(display_list: list, viewport_h: int) -> int {
+    local cfg: EngineConfig = engine_config();
+    local n: int = list_length(display_list);
+    if n == 0 {
+        return viewport_h;
+    }
+    local last_cmd: DrawCmd = get(display_list, n - 1);
+    local h: int = last_cmd.bottom + cfg.v_step;
+    if h < viewport_h {
+        return viewport_h;
+    }
+    return h;
+}
+
+def clamp_scroll(scroll: int, doc_h: int, viewport_h: int) -> int {
+    local max_s: int = doc_h - viewport_h;
+    if max_s < 0 {
+        max_s = 0;
+    }
+    if scroll < 0 {
+        return 0;
+    }
+    if scroll > max_s {
+        return max_s;
+    }
+    return scroll;
+}
+
+def find_clicked_href(display_list: list, x: int, y: int) -> str {
+    local i: int = list_length(display_list) - 1;
+    while i >= 0 {
+        local cmd: DrawCmd = get(display_list, i);
+        if utf8_length(cmd.href) > 0 {
+            if x >= cmd.left && x <= cmd.right && y >= cmd.top && y <= cmd.bottom {
+                return cmd.href;
+            }
+        }
+        i = i - 1;
+    }
+    return "";
+}
+
+def hit_test_layout(box: LayoutBox, x: int, y: int) -> LayoutBox {
+    local n: int = list_length(box.children);
+    local i: int = n - 1;
+    while i >= 0 {
+        local child: LayoutBox = get(box.children, i);
+        local hit: LayoutBox = hit_test_layout(child, x, y);
+        if hit.width > 0 || hit.height > 0 {
+            return hit;
+        }
+        i = i - 1;
+    }
+
+    if x >= box.x && x <= box.x + box.width && y >= box.y && y <= box.y + box.height {
+        local disp: str = to_lower_ascii(trim_ws(layout_style_get(box.style, "display", ua_display_for_tag(box.node.tag))));
+        if disp != "none" {
+            return box;
+        }
+    }
+
+    return new_layout_box(box.node, map_new(), 0, 0, 0, box.rtl);
+}

@@ -1,0 +1,211 @@
+import "browser/constants.us";
+import "browser/parser.us";
+import "browser/css.us";
+import "browser/layout.us";
+import "browser/graphics.us";
+
+def gui_read_file(path: str) -> str {
+    local fp: str = fopen(path, "rb");
+    if fp == null {
+        return "";
+    }
+    
+    local buffer: str = malloc(4096);
+    if buffer == null {
+        fclose(fp);
+        return "";
+    }
+    local content: str = "";
+    while feof(fp) == 0 {
+        local part: str = fgets(buffer, 4096, fp);
+        if part != null {
+            content = concat(content, part);
+        }
+    }
+    free(buffer);
+    fclose(fp);
+    return content;
+}
+
+def collect_node_text(node: Node) -> str {
+    if node.kind == 1 {
+        return node.text;
+    }
+    local out: str = "";
+    local i: int = 0;
+    local n: int = list_length(node.children);
+    while i < n {
+        out = concat(out, collect_node_text(get(node.children, i)));
+        i = i + 1;
+    }
+    return out;
+}
+
+def resolve_path(href: str) -> str {
+    local cfg: EngineConfig = engine_config();
+    local clean: str = trim_ws(href);
+    local n: int = utf8_length(clean);
+    local i: int = 0;
+    while i < n {
+        if char_at(clean, i) == 63 || char_at(clean, i) == 35 {
+            clean = slice(clean, 0, i);
+            break;
+        }
+        i = i + 1;
+    }
+    if utf8_length(clean) > 0 {
+        if char_at(clean, 0) == 47 {
+            clean = slice(clean, 1, utf8_length(clean) - 1);
+        }
+    }
+    return concat(concat(cfg.base_dir, "/"), clean);
+}
+
+def collect_css(node: Node) -> str {
+    local css: str = "";
+    if node.kind == 2 {
+        if node.tag == "style" {
+            return concat(collect_node_text(node), "\n");
+        }
+        if node.tag == "link" && map_has(node.attributes, "rel") && map_has(node.attributes, "href") {
+            local rel: str = to_lower_ascii(trim_ws(map_get(node.attributes, "rel")));
+            if rel == "stylesheet" {
+                local href: str = map_get(node.attributes, "href");
+                if contains_substring(href, "://") {
+                    print("warning: remote CSS is not supported: %s\n", href);
+                } else {
+                    local path: str = resolve_path(href);
+                    local content: str = gui_read_file(path);
+                    if utf8_length(content) == 0 {
+                        print("warning: cannot read CSS file (or it is empty): %s\n", path);
+                    }
+                    return concat(content, "\n");
+                }
+            }
+        }
+    }
+    local i: int = 0;
+    local n: int = list_length(node.children);
+    while i < n {
+        css = concat(css, collect_css(get(node.children, i)));
+        i = i + 1;
+    }
+    return css;
+}
+
+def quote_text(txt: str) -> str {
+    local buf: str = malloc(4);
+    if buf == null {
+        return txt;
+    }
+    sprint(buf, "%c", 34);
+    local q: str = buf;
+    return concat(concat(q, txt), q);
+}
+
+def add_style(out: str, st: map, key: str) -> str {
+    if !map_has(st, key) {
+        return out;
+    }
+    local v: str = map_get(st, key);
+    return concat(concat(concat(concat(out, " | "), key), ": "), v);
+}
+
+def style_summary(box: LayoutBox) -> str {
+    local cfg: EngineConfig = engine_config();
+    local node: Node = box.node;
+    local st: map = box.style;
+
+    local out: str = concat("font: ", layout_style_get(st, "font-family", cfg.font_family));
+    out = concat(concat(out, " "), layout_style_get(st, "font-size", "16px"));
+    out = concat(concat(out, " "), layout_normalize_weight(layout_style_get(st, "font-weight", "normal")));
+    out = concat(concat(out, " "), layout_normalize_style(layout_style_get(st, "font-style", "normal")));
+    out = concat(concat(out, " | color: "), layout_style_get(st, "color", "black"));
+
+    if node.kind == 2 {
+        out = concat(concat(out, " | display: "), layout_style_get(st, "display", ua_display_for_tag(node.tag)));
+        out = add_style(out, st, "background");
+        out = add_style(out, st, "background-color");
+        out = add_style(out, st, "padding");
+        out = add_style(out, st, "border");
+        out = add_style(out, st, "border-width");
+        out = add_style(out, st, "border-color");
+        out = add_style(out, st, "border-radius");
+        out = add_style(out, st, "text-align");
+        out = add_style(out, st, "flex-direction");
+        out = add_style(out, st, "justify-content");
+        out = add_style(out, st, "gap");
+        out = add_style(out, st, "grid-template-columns");
+    }
+    return out;
+}
+
+def node_name(node: Node) -> str {
+    if node.kind == 1 {
+        return quote_text(trim_ws(node.text));
+    }
+    local name: str = node.tag;
+    if map_has(node.attributes, "id") {
+        local id_value: str = map_get(node.attributes, "id");
+        name = concat(concat(name, "#"), id_value);
+    }
+    if map_has(node.attributes, "class") {
+        local class_value: str = map_get(node.attributes, "class");
+        name = concat(concat(name, "."), class_value);
+    }
+    return name;
+}
+
+def print_box_tree(box: LayoutBox, prefix: str, is_last: bool, is_root: bool) -> void {
+    local branch: str = "|-- ";
+    local next_prefix: str = concat(prefix, "|   ");
+    if is_last {
+        branch = "`-- ";
+        next_prefix = concat(prefix, "    ");
+    }
+    if is_root {
+        branch = "";
+        next_prefix = "";
+    }
+
+    local node: Node = box.node;
+    local hidden: bool = false;
+    if node.kind == 2 {
+        if node.tag == "head" || node.tag == "style" || node.tag == "script" {
+            hidden = true;
+        } else if layout_style_get(box.style, "display", "") == "none" {
+            hidden = true;
+        }
+    }
+
+    if hidden {
+        print("%s%s%s  (hidden)\n", prefix, branch, node_name(node));
+        return;
+    }
+
+    print("%s%s%s  [x=%d y=%d w=%d h=%d | %s]\n", prefix, branch, node_name(node), box.x, box.y, box.width, box.height, style_summary(box));
+
+    local i: int = 0;
+    local n: int = list_length(box.children);
+    while i < n {
+        print_box_tree(get(box.children, i), next_prefix, i == n - 1, false);
+        i = i + 1;
+    }
+}
+
+def main() -> int {
+    local cfg: EngineConfig = engine_config();
+    local html: str = gui_read_file(resolve_path(cfg.default_file));
+
+    if utf8_length(html) == 0 {
+        print("error: cannot read %s\n", cfg.default_file);
+        return 1;
+    }
+
+    local html_parser: HTMLParser = new_parser(html);
+    local root: Node = parse(html_parser);
+    local css_rules: list = css_parse_rules(collect_css(root));
+    local root_box: LayoutBox = layout_node(root, css_rules, 0, 0, cfg.width, false, inherited_properties());
+    print_box_tree(root_box, "", true, true);
+    return 0;
+}

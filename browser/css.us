@@ -1,0 +1,602 @@
+import "constants.us";
+import "parser.us";
+
+type Selector struct {
+    kind: int;
+    val: str;
+    priority: int;
+    left: map;
+    right: map;
+}
+
+type StyleRule struct {
+    selector: Selector;
+    declarations: map;
+    order: int;
+}
+
+type CSSParser struct {
+    source: str;
+    length: int;
+    index: int;
+}
+
+type BoxEdges struct {
+    top: float;
+    right: float;
+    bottom: float;
+    left: float;
+}
+
+def inherited_properties() -> map {
+    local cfg: EngineConfig = engine_config();
+    local props: map = map_new();
+    map_set(props, "font-size", "16px");
+    map_set(props, "font-style", "normal");
+    map_set(props, "font-weight", "normal");
+    map_set(props, "color", "black");
+    map_set(props, "text-align", "left");
+    map_set(props, "font-family", cfg.font_family);
+    return props;
+}
+
+def ua_display_for_tag(tag: str) -> str {
+    local t: str = to_lower_ascii(trim_ws(tag));
+    if t == "span" {
+        return "inline";
+    }
+    if t == "button" || t == "img" || t == "video" || t == "audio" {
+        return "inline-block";
+    }
+    if t == "li" {
+        return "list-item";
+    }
+    if t == "table" {
+        return "table";
+    }
+    if t == "tr" {
+        return "table-row";
+    }
+    if t == "td" || t == "th" {
+        return "table-cell";
+    }
+    return "block";
+}
+
+def strip_css_comments(s: str) -> str {
+    local n: int = utf8_length(s);
+    local i: int = 0;
+    local out: str = "";
+    while i < n {
+        if i + 1 < n && char_at(s, i) == 47 && char_at(s, i + 1) == 42 {
+            i = i + 2;
+            while i + 1 < n {
+                if char_at(s, i) == 42 && char_at(s, i + 1) == 47 {
+                    i = i + 2;
+                    break;
+                }
+                i = i + 1;
+            }
+        } else {
+            out = concat(out, slice(s, i, 1));
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+def contains_substring(haystack: str, needle: str) -> bool {
+    local h_len: int = utf8_length(haystack);
+    local n_len: int = utf8_length(needle);
+    if n_len == 0 {
+        return true;
+    }
+    if n_len > h_len {
+        return false;
+    }
+    local i: int = 0;
+    while i <= h_len - n_len {
+        if slice(haystack, i, n_len) == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+def strip_important(val: str) -> str {
+    local s: str = trim_ws(val);
+    local target: str = "!important";
+    local s_len: int = utf8_length(s);
+    local t_len: int = utf8_length(target);
+    local i: int = 0;
+    local out: str = "";
+    while i < s_len {
+        if i + t_len <= s_len && slice(s, i, t_len) == target {
+            i = i + t_len;
+        } else {
+            out = concat(out, slice(s, i, 1));
+            i = i + 1;
+        }
+    }
+    return trim_ws(out);
+}
+
+def split_css_classes(raw: str) -> list {
+    local out: list = list_new();
+    local n: int = utf8_length(raw);
+    local i: int = 0;
+    local cur: str = "";
+    while i < n {
+        local c: int = char_at(raw, i);
+        if is_ws_code(c) {
+            if utf8_length(cur) > 0 {
+                push(out, to_lower_ascii(cur));
+                cur = "";
+            }
+        } else {
+            cur = concat(cur, slice(raw, i, 1));
+        }
+        i = i + 1;
+    }
+    if utf8_length(cur) > 0 {
+        push(out, to_lower_ascii(cur));
+    }
+    return out;
+}
+
+def has_class_name(cls_attr: str, target_class: str) -> bool {
+    local classes: list = split_css_classes(cls_attr);
+    local target: str = to_lower_ascii(trim_ws(target_class));
+    local i: int = 0;
+    local n: int = list_length(classes);
+    while i < n {
+        if get(classes, i) == target {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+def new_css_parser(source: str) -> CSSParser {
+    return CSSParser {
+        source: strip_css_comments(source),
+        length: utf8_length(strip_css_comments(source)),
+        index: 0
+    };
+}
+
+def css_skip_ws(p: CSSParser) -> void {
+    while p.index < p.length && is_ws_code(char_at(p.source, p.index)) {
+        p.index = p.index + 1;
+    }
+}
+
+def css_ignore_until(p: CSSParser, stop_brace: bool) -> str {
+    while p.index < p.length {
+        local code: int = char_at(p.source, p.index);
+        if code == 59 {
+            return ";";
+        }
+        if stop_brace && code == 125 {
+            return "}";
+        }
+        p.index = p.index + 1;
+    }
+    return "";
+}
+
+def is_css_word_char(code: int) -> bool {
+    if code == 35 || code == 45 || code == 46 || code == 37 || code == 95 {
+        return true;
+    }
+    if code >= 48 && code <= 57 {
+        return true;
+    }
+    if code >= 65 && code <= 90 {
+        return true;
+    }
+    if code >= 97 && code <= 122 {
+        return true;
+    }
+    return false;
+}
+
+def css_read_word(p: CSSParser) -> str {
+    local start: int = p.index;
+    local depth: int = 0;
+    while p.index < p.length {
+        local code: int = char_at(p.source, p.index);
+        if code == 40 {
+            depth = depth + 1;
+            p.index = p.index + 1;
+        } else if code == 41 {
+            if depth > 0 {
+                depth = depth - 1;
+            }
+            p.index = p.index + 1;
+        } else if depth > 0 {
+            p.index = p.index + 1;
+        } else if is_css_word_char(code) {
+            p.index = p.index + 1;
+        } else {
+            break;
+        }
+    }
+    if p.index == start {
+        return "";
+    }
+    return slice(p.source, start, p.index - start);
+}
+
+def css_parse_pair(p: CSSParser, out_pairs: map, out_important: map) -> bool {
+    local prop: str = to_lower_ascii(trim_ws(css_read_word(p)));
+    if utf8_length(prop) == 0 {
+        return false;
+    }
+    css_skip_ws(p);
+    if p.index >= p.length || char_at(p.source, p.index) != 58 {
+        return false;
+    }
+    p.index = p.index + 1;
+    css_skip_ws(p);
+
+    local start: int = p.index;
+    local quote: int = 0;
+    local depth: int = 0;
+    while p.index < p.length {
+        local code: int = char_at(p.source, p.index);
+        if quote != 0 {
+            if code == quote {
+                quote = 0;
+            }
+        } else if code == 34 || code == 39 {
+            quote = code;
+        } else if code == 40 {
+            depth = depth + 1;
+        } else if code == 41 && depth > 0 {
+            depth = depth - 1;
+        } else if depth == 0 && (code == 59 || code == 125) {
+            break;
+        }
+        p.index = p.index + 1;
+    }
+
+    local raw_val: str = trim_ws(slice(p.source, start, p.index - start));
+    local is_imp: bool = contains_substring(raw_val, "!important");
+    if is_imp {
+        map_set(out_important, prop, true);
+    }
+    map_set(out_pairs, prop, strip_important(raw_val));
+    return true;
+}
+
+def css_parse_body(p: CSSParser) -> map {
+    local pairs: map = map_new();
+    local important: map = map_new();
+    map_set(pairs, "__important__", important);
+
+    while p.index < p.length && char_at(p.source, p.index) != 125 {
+        local ok: bool = css_parse_pair(p, pairs, important);
+        if ok {
+            css_skip_ws(p);
+            if p.index < p.length && char_at(p.source, p.index) == 59 {
+                p.index = p.index + 1;
+                css_skip_ws(p);
+            }
+        } else {
+            local stop: str = css_ignore_until(p, true);
+            if stop == ";" {
+                p.index = p.index + 1;
+                css_skip_ws(p);
+            } else {
+                break;
+            }
+        }
+    }
+    return pairs;
+}
+
+def make_simple_selector(kind: int, val: str, priority: int) -> Selector {
+    return Selector {
+        kind: kind,
+        val: to_lower_ascii(trim_ws(val)),
+        priority: priority,
+        left: map_new(),
+        right: map_new()
+    };
+}
+
+def parse_simple_selector(raw: str) -> Selector {
+    local s: str = to_lower_ascii(trim_ws(raw));
+    local n: int = utf8_length(s);
+    if n == 0 {
+        return make_simple_selector(4, "*", 0);
+    }
+    local first: int = char_at(s, 0);
+    if first == 46 {
+        return make_simple_selector(2, slice(s, 1, n - 1), 10);
+    }
+    if first == 35 {
+        return make_simple_selector(3, slice(s, 1, n - 1), 100);
+    }
+    if first == 42 {
+        return make_simple_selector(4, "*", 0);
+    }
+    if first == 58 {
+        local name: str = slice(s, 1, n - 1);
+        local p_idx: int = find(name, "(");
+        if p_idx >= 0 {
+            name = slice(name, 0, p_idx);
+        }
+        return make_simple_selector(5, name, 10);
+    }
+    return make_simple_selector(1, s, 1);
+}
+
+def selector_matches_simple(sel: Selector, node: Node) -> bool {
+    if node.kind != 2 {
+        return false;
+    }
+    if sel.kind == 4 {
+        return true;
+    }
+    if sel.kind == 1 {
+        return to_lower_ascii(node.tag) == sel.val;
+    }
+    if sel.kind == 3 {
+        if !map_has(node.attributes, "id") {
+            return false;
+        }
+        return to_lower_ascii(map_get(node.attributes, "id")) == sel.val;
+    }
+    if sel.kind == 2 {
+        if !map_has(node.attributes, "class") {
+            return false;
+        }
+        return has_class_name(map_get(node.attributes, "class"), sel.val);
+    }
+    return false;
+}
+
+def split_selector_list(raw: str) -> list {
+    local out: list = list_new();
+    local n: int = utf8_length(raw);
+    local i: int = 0;
+    local cur: str = "";
+    while i < n {
+        local code: int = char_at(raw, i);
+        if code == 44 {
+            local trimmed: str = trim_ws(cur);
+            if utf8_length(trimmed) > 0 {
+                push(out, trimmed);
+            }
+            cur = "";
+        } else {
+            cur = concat(cur, slice(raw, i, 1));
+        }
+        i = i + 1;
+    }
+    local last: str = trim_ws(cur);
+    if utf8_length(last) > 0 {
+        push(out, last);
+    }
+    return out;
+}
+
+def resolve_css_vars(val: str, vars_map: map) -> str {
+    local cur: str = strip_important(val);
+    local guard: int = 0;
+    while contains_substring(cur, "var(") && guard < 8 {
+        local start: int = find(cur, "var(");
+        local n: int = utf8_length(cur);
+        local i: int = start + 4;
+        local depth: int = 1;
+        while i < n && depth > 0 {
+            local c: int = char_at(cur, i);
+            if c == 40 {
+                depth = depth + 1;
+            } else if c == 41 {
+                depth = depth - 1;
+            }
+            i = i + 1;
+        }
+        if depth != 0 {
+            break;
+        }
+        local inner: str = trim_ws(slice(cur, start + 4, i - start - 5));
+        local var_name: str = inner;
+        local fallback: str = "";
+        local comma: int = find(inner, ",");
+        if comma >= 0 {
+            var_name = trim_ws(slice(inner, 0, comma));
+            fallback = trim_ws(slice(inner, comma + 1, utf8_length(inner) - comma - 1));
+        }
+        local replacement: str = fallback;
+        if map_has(vars_map, var_name) {
+            replacement = map_get(vars_map, var_name);
+        }
+        local prefix: str = slice(cur, 0, start);
+        local suffix: str = slice(cur, i, n - i);
+        local next_val: str = concat(concat(prefix, replacement), suffix);
+        if next_val == cur {
+            break;
+        }
+        cur = next_val;
+        guard = guard + 1;
+    }
+    return trim_ws(cur);
+}
+
+def css_parse_rules(source: str) -> list {
+    local rules: list = list_new();
+    local p: CSSParser = new_css_parser(source);
+    local order: int = 0;
+
+    while p.index < p.length {
+        css_skip_ws(p);
+        if p.index >= p.length {
+            break;
+        }
+
+        local sel_start: int = p.index;
+        while p.index < p.length && char_at(p.source, p.index) != 123 {
+            p.index = p.index + 1;
+        }
+        if p.index >= p.length {
+            break;
+        }
+        local sel_text: str = trim_ws(slice(p.source, sel_start, p.index - sel_start));
+        p.index = p.index + 1;
+        css_skip_ws(p);
+
+        local decls: map = css_parse_body(p);
+        if p.index < p.length && char_at(p.source, p.index) == 125 {
+            p.index = p.index + 1;
+        }
+
+        if contains_substring(sel_text, "@media") {
+            continue;
+        }
+
+        local sel_list: list = split_selector_list(sel_text);
+        local s_idx: int = 0;
+        local s_len: int = list_length(sel_list);
+        while s_idx < s_len {
+            local sel: Selector = parse_simple_selector(get(sel_list, s_idx));
+            push(rules, StyleRule {
+                selector: sel,
+                declarations: decls,
+                order: order
+            });
+            order = order + 1;
+            s_idx = s_idx + 1;
+        }
+    }
+
+    return rules;
+}
+
+def css_apply(style: map, ranks: map, declarations: map, priority: int) -> void {
+    local props: list = css_prop_names();
+    local important: map = map_get(declarations, "__important__");
+    local i: int = 0;
+    local n: int = list_length(props);
+    while i < n {
+        local prop: str = get(props, i);
+        if map_has(declarations, prop) {
+            local rank: int = priority;
+            if map_has(important, prop) {
+                rank = rank + 10000;
+            }
+            local allowed: bool = true;
+            if map_has(ranks, prop) {
+                local old: int = map_get(ranks, prop);
+                allowed = rank >= old;
+            }
+            if allowed {
+                map_set(style, prop, map_get(declarations, prop));
+                map_set(ranks, prop, rank);
+            }
+        }
+        i = i + 1;
+    }
+}
+
+def css_prop_names() -> list {
+    local props: list = list_new();
+    push(props, "display");
+    push(props, "padding");
+    push(props, "width");
+    push(props, "height");
+    push(props, "font-size");
+    push(props, "font-weight");
+    push(props, "font-style");
+    push(props, "font-family");
+    push(props, "color");
+    push(props, "text-align");
+    push(props, "background");
+    push(props, "background-color");
+    push(props, "border");
+    push(props, "border-width");
+    push(props, "border-color");
+    push(props, "border-radius");
+    push(props, "flex-direction");
+    push(props, "justify-content");
+    push(props, "gap");
+    push(props, "grid-template-columns");
+    return props;
+}
+
+def css_tag_defaults(style: map, tag: str) -> void {
+    if tag == "h1" {
+        map_set(style, "font-size", "32px");
+        map_set(style, "font-weight", "bold");
+    } else if tag == "h2" {
+        map_set(style, "font-size", "24px");
+        map_set(style, "font-weight", "bold");
+    } else if tag == "h3" {
+        map_set(style, "font-size", "19px");
+        map_set(style, "font-weight", "bold");
+    } else if tag == "b" || tag == "strong" {
+        map_set(style, "font-weight", "bold");
+    } else if tag == "i" || tag == "em" {
+        map_set(style, "font-style", "italic");
+    }
+}
+
+def css_compute_style(node: Node, rules: list) -> map {
+    local style: map = map_new();
+    local ranks: map = map_new();
+    css_tag_defaults(style, to_lower_ascii(node.tag));
+
+    local r: int = 0;
+    local rn: int = list_length(rules);
+    while r < rn {
+        local rule: StyleRule = get(rules, r);
+        if selector_matches_simple(rule.selector, node) {
+            local sel: Selector = rule.selector;
+            css_apply(style, ranks, rule.declarations, sel.priority);
+        }
+        r = r + 1;
+    }
+
+    if map_has(node.attributes, "style") {
+        local inline_text: str = map_get(node.attributes, "style");
+        local ip: CSSParser = new_css_parser(inline_text);
+        css_skip_ws(ip);
+        css_apply(style, ranks, css_parse_body(ip), 1000);
+    }
+    return style;
+}
+
+def css_inherit(style: map, parent_style: map) -> void {
+    local names: list = list_new();
+    push(names, "font-size");
+    push(names, "font-weight");
+    push(names, "font-style");
+    push(names, "font-family");
+    push(names, "color");
+    push(names, "text-align");
+    local i: int = 0;
+    local n: int = list_length(names);
+    while i < n {
+        local k: str = get(names, i);
+        if !map_has(style, k) {
+            if map_has(parent_style, k) {
+                map_set(style, k, map_get(parent_style, k));
+            }
+        }
+        i = i + 1;
+    }
+}
+
+def empty_box_edges() -> BoxEdges {
+    return BoxEdges {
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: 0.0
+    };
+}

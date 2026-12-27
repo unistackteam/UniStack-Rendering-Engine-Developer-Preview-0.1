@@ -1,0 +1,481 @@
+type Node struct {
+    kind: int;
+    text: str;
+    tag: str;
+    attributes: map;
+    children: list;
+    parent: pointer;
+}
+
+type HTMLParser struct {
+    body: str;
+    unfinished: list;
+}
+
+type AttrResult struct {
+    tag: str;
+    attributes: map;
+}
+
+def is_ws_code(code: int) -> bool {
+    if code == 32 || code == 9 || code == 10 || code == 13 || code == 65279 {
+        return true;
+    }
+    return false;
+}
+
+def lower_char_code(code: int) -> int {
+    if code >= 65 && code <= 90 {
+        return code + 32;
+    }
+    return code;
+}
+
+def to_lower_ascii(s: str) -> str {
+    local out: str = "";
+    local n: int = utf8_length(s);
+    local i: int = 0;
+    while i < n {
+        local c: int = char_at(s, i);
+        local lc: int = lower_char_code(c);
+        out = concat(out, slice(s, i, 1));
+        if lc != c {
+            if lc == 97 { out = concat(slice(out, 0, utf8_length(out) - 1), "a"); }
+            else if lc == 98 { out = concat(slice(out, 0, utf8_length(out) - 1), "b"); }
+            else if lc == 99 { out = concat(slice(out, 0, utf8_length(out) - 1), "c"); }
+            else if lc == 100 { out = concat(slice(out, 0, utf8_length(out) - 1), "d"); }
+            else if lc == 101 { out = concat(slice(out, 0, utf8_length(out) - 1), "e"); }
+            else if lc == 102 { out = concat(slice(out, 0, utf8_length(out) - 1), "f"); }
+            else if lc == 103 { out = concat(slice(out, 0, utf8_length(out) - 1), "g"); }
+            else if lc == 104 { out = concat(slice(out, 0, utf8_length(out) - 1), "h"); }
+            else if lc == 105 { out = concat(slice(out, 0, utf8_length(out) - 1), "i"); }
+            else if lc == 106 { out = concat(slice(out, 0, utf8_length(out) - 1), "j"); }
+            else if lc == 107 { out = concat(slice(out, 0, utf8_length(out) - 1), "k"); }
+            else if lc == 108 { out = concat(slice(out, 0, utf8_length(out) - 1), "l"); }
+            else if lc == 109 { out = concat(slice(out, 0, utf8_length(out) - 1), "m"); }
+            else if lc == 110 { out = concat(slice(out, 0, utf8_length(out) - 1), "n"); }
+            else if lc == 111 { out = concat(slice(out, 0, utf8_length(out) - 1), "o"); }
+            else if lc == 112 { out = concat(slice(out, 0, utf8_length(out) - 1), "p"); }
+            else if lc == 113 { out = concat(slice(out, 0, utf8_length(out) - 1), "q"); }
+            else if lc == 114 { out = concat(slice(out, 0, utf8_length(out) - 1), "r"); }
+            else if lc == 115 { out = concat(slice(out, 0, utf8_length(out) - 1), "s"); }
+            else if lc == 116 { out = concat(slice(out, 0, utf8_length(out) - 1), "t"); }
+            else if lc == 117 { out = concat(slice(out, 0, utf8_length(out) - 1), "u"); }
+            else if lc == 118 { out = concat(slice(out, 0, utf8_length(out) - 1), "v"); }
+            else if lc == 119 { out = concat(slice(out, 0, utf8_length(out) - 1), "w"); }
+            else if lc == 120 { out = concat(slice(out, 0, utf8_length(out) - 1), "x"); }
+            else if lc == 121 { out = concat(slice(out, 0, utf8_length(out) - 1), "y"); }
+            else if lc == 122 { out = concat(slice(out, 0, utf8_length(out) - 1), "z"); }
+        }
+        i++;
+    }
+    return out;
+}
+
+def trim_ws(s: str) -> str {
+    local n: int = utf8_length(s);
+    local start: int = 0;
+    while start < n && is_ws_code(char_at(s, start)) {
+        start++;
+    }
+    local end_idx: int = n;
+    while end_idx > start && is_ws_code(char_at(s, end_idx - 1)) {
+        end_idx--;
+    }
+    return slice(s, start, end_idx - start);
+}
+
+def rstrip_space(s: str) -> str {
+    local n: int = utf8_length(s);
+    while n > 0 && char_at(s, n - 1) == 32 {
+        n--;
+    }
+    return slice(s, 0, n);
+}
+
+def is_self_closing_tag(tag: str) -> bool {
+    local t: str = to_lower_ascii(tag);
+    if t == "area" || t == "base" || t == "br" || t == "col" || t == "embed" || t == "hr" || t == "img" {
+        return true;
+    }
+    if t == "input" || t == "link" || t == "meta" || t == "param" || t == "source" || t == "track" || t == "wbr" {
+        return true;
+    }
+    return false;
+}
+
+def is_head_tag(tag: str) -> bool {
+    local t: str = to_lower_ascii(tag);
+    if t == "base" || t == "basefont" || t == "bgsound" || t == "noscript" || t == "link" {
+        return true;
+    }
+    if t == "meta" || t == "title" || t == "style" || t == "script" {
+        return true;
+    }
+    return false;
+}
+
+def make_text_node(text: str, parent: pointer) -> Node {
+    return Node {
+        kind: 1,
+        text: text,
+        tag: "",
+        attributes: map_new(),
+        children: list_new(),
+        parent: parent
+    };
+}
+
+def make_element_node(tag: str, attributes: map, parent: pointer) -> Node {
+    return Node {
+        kind: 2,
+        text: "",
+        tag: tag,
+        attributes: attributes,
+        children: list_new(),
+        parent: parent
+    };
+}
+
+def new_parser(body: str) -> HTMLParser {
+    return HTMLParser {
+        body: body,
+        unfinished: list_new()
+    };
+}
+
+def get_attributes(text: str) -> AttrResult {
+    local i: int = 0;
+    local n: int = utf8_length(text);
+
+    while i < n && is_ws_code(char_at(text, i)) {
+        i++;
+    }
+    local start: int = i;
+    while i < n && !is_ws_code(char_at(text, i)) {
+        i++;
+    }
+    local tag: str = to_lower_ascii(slice(text, start, i - start));
+    local attributes: map = map_new();
+
+    while i < n {
+        while i < n && is_ws_code(char_at(text, i)) {
+            i++;
+        }
+        if i >= n {
+            break;
+        }
+
+        start = i;
+        while i < n && !is_ws_code(char_at(text, i)) && char_at(text, i) != 61 {
+            i++;
+        }
+        local name: str = to_lower_ascii(slice(text, start, i - start));
+        if utf8_length(name) == 0 {
+            i++;
+            continue;
+        }
+
+        while i < n && is_ws_code(char_at(text, i)) {
+            i++;
+        }
+
+        if i >= n || char_at(text, i) != 61 {
+            map_set(attributes, name, "");
+            continue;
+        }
+
+        i++;
+        while i < n && is_ws_code(char_at(text, i)) {
+            i++;
+        }
+
+        local val: str = "";
+        local q: int = 0;
+        if i < n && (char_at(text, i) == 34 || char_at(text, i) == 39) {
+            q = char_at(text, i);
+            i++;
+            start = i;
+            while i < n && char_at(text, i) != q {
+                i++;
+            }
+            val = slice(text, start, i - start);
+            i++;
+        } else {
+            start = i;
+            while i < n && !is_ws_code(char_at(text, i)) {
+                i++;
+            }
+            val = slice(text, start, i - start);
+        }
+
+        map_set(attributes, name, val);
+    }
+
+    return AttrResult {
+        tag: tag,
+        attributes: attributes
+    };
+}
+
+def add_text(p: HTMLParser, text: str) -> void {
+    if utf8_length(trim_ws(text)) == 0 {
+        return;
+    }
+    implicit_tags(p, "");
+    local last_idx: int = list_length(p.unfinished) - 1;
+    local parent_node: Node = get(p.unfinished, last_idx);
+    local parent_ptr: pointer = ref(parent_node);
+    local node: Node = make_text_node(text, parent_ptr);
+    push(parent_node.children, node);
+}
+
+def add_tag(p: HTMLParser, raw_tag: str) -> void {
+    local res: AttrResult = get_attributes(raw_tag);
+    local tag: str = res.tag;
+    local attributes: map = res.attributes;
+
+    if utf8_length(tag) > 0 && char_at(tag, 0) == 33 {
+        return;
+    }
+
+    local xml_self_closing: bool = map_has(attributes, "/");
+    if xml_self_closing {
+        map_set(attributes, "/", "");
+    }
+
+    implicit_tags(p, tag);
+
+    local u_len: int = list_length(p.unfinished);
+    if !(utf8_length(tag) > 0 && char_at(tag, 0) == 47) {
+        if (tag == "html" || tag == "head" || tag == "body") && u_len > 0 {
+            local top_node: Node = get(p.unfinished, u_len - 1);
+            if top_node.tag == tag {
+                return;
+            }
+        }
+    }
+
+    if utf8_length(tag) > 0 && char_at(tag, 0) == 47 {
+        if u_len <= 1 {
+            return;
+        }
+        local closed_node: Node = pop(p.unfinished);
+        local new_top_idx: int = list_length(p.unfinished) - 1;
+        local parent_node: Node = get(p.unfinished, new_top_idx);
+        push(parent_node.children, closed_node);
+    } else if is_self_closing_tag(tag) || xml_self_closing {
+        local last_idx: int = list_length(p.unfinished) - 1;
+        local parent_node: Node = get(p.unfinished, last_idx);
+        local sc_node: Node = make_element_node(tag, attributes, ref(parent_node));
+        push(parent_node.children, sc_node);
+    } else {
+        local parent_ptr: pointer = null;
+        if u_len > 0 {
+            local parent_node: Node = get(p.unfinished, u_len - 1);
+            parent_ptr = ref(parent_node);
+        }
+        local elem_node: Node = make_element_node(tag, attributes, parent_ptr);
+        push(p.unfinished, elem_node);
+    }
+}
+
+def implicit_tags(p: HTMLParser, tag: str) -> void {
+    while true {
+        local u_len: int = list_length(p.unfinished);
+        if u_len == 0 && tag != "html" {
+            add_tag(p, "html");
+        } else if u_len == 1 {
+            local first_node: Node = get(p.unfinished, 0);
+            if first_node.tag == "html" && tag != "head" && tag != "body" && tag != "/html" {
+                if is_head_tag(tag) {
+                    add_tag(p, "head");
+                } else {
+                    add_tag(p, "body");
+                }
+            } else {
+                break;
+            }
+        } else if u_len == 2 {
+            local n0: Node = get(p.unfinished, 0);
+            local n1: Node = get(p.unfinished, 1);
+            if n0.tag == "html" && n1.tag == "head" && tag != "/head" && !is_head_tag(tag) {
+                add_tag(p, "/head");
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+def finish(p: HTMLParser) -> Node {
+    if list_length(p.unfinished) == 0 {
+        implicit_tags(p, "");
+    }
+    while list_length(p.unfinished) > 1 {
+        local node: Node = pop(p.unfinished);
+        local parent: Node = get(p.unfinished, list_length(p.unfinished) - 1);
+        push(parent.children, node);
+    }
+    local root: Node = pop(p.unfinished);
+    return root;
+}
+
+def parse(p: HTMLParser) -> Node {
+    local text: str = "";
+    local in_tag: bool = false;
+    local n: int = utf8_length(p.body);
+    local i: int = 0;
+
+    while i < n {
+        local ch_code: int = char_at(p.body, i);
+        local ch_str: str = slice(p.body, i, 1);
+
+        if ch_code == 60 {
+            in_tag = true;
+            if utf8_length(text) > 0 {
+                add_text(p, text);
+            }
+            text = "";
+        } else if ch_code == 62 && in_tag {
+            in_tag = false;
+            add_tag(p, text);
+            text = "";
+        } else {
+            text = concat(text, ch_str);
+        }
+        i++;
+    }
+
+    if !in_tag && utf8_length(text) > 0 {
+        add_text(p, text);
+    }
+
+    return finish(p);
+}
+
+def tree_to_html(node: Node) -> str {
+    if node.kind == 1 {
+        return node.text;
+    }
+
+    local attrs_str: str = "";
+
+    if is_self_closing_tag(node.tag) {
+        return concat(concat("<", node.tag), ">");
+    }
+
+    local children_html: str = "";
+    local c_len: int = list_length(node.children);
+    local idx: int = 0;
+    while idx < c_len {
+        local child: Node = get(node.children, idx);
+        children_html = concat(children_html, tree_to_html(child));
+        idx++;
+    }
+
+    local open_part: str = concat(concat("<", node.tag), attrs_str);
+    open_part = concat(open_part, ">");
+    local close_part: str = concat(concat("</", node.tag), ">");
+    return concat(concat(open_part, children_html), close_part);
+}
+
+def print_tree(node: Node) -> void {
+    print("%s\n", tree_to_html(node));
+}
+
+def visit_extract(node: Node, state: map) -> void {
+    local cur_text: str = map_get(state, "text");
+    local cur_entity: str = map_get(state, "entity");
+    local in_entity: bool = map_get(state, "in_entity");
+    local in_ws: bool = map_get(state, "in_ws");
+
+    if node.kind == 2 {
+        local norm_tag: str = to_lower_ascii(trim_ws(node.tag));
+        if norm_tag == "br" || norm_tag == "br/" {
+            cur_text = rstrip_space(cur_text);
+            cur_text = concat(cur_text, "\n");
+            map_set(state, "text", cur_text);
+            map_set(state, "in_ws", false);
+            return;
+        }
+
+        local c_len: int = list_length(node.children);
+        local j: int = 0;
+        while j < c_len {
+            visit_extract(get(node.children, j), state);
+            j++;
+        }
+
+        cur_text = map_get(state, "text");
+        if norm_tag == "div" || norm_tag == "p" || norm_tag == "h1" || norm_tag == "h2" || norm_tag == "h3" || norm_tag == "h4" || norm_tag == "h5" || norm_tag == "h6" {
+            cur_text = rstrip_space(cur_text);
+            cur_text = concat(cur_text, "\n");
+            map_set(state, "text", cur_text);
+            map_set(state, "in_ws", false);
+        } else if norm_tag == "button" {
+            cur_text = concat(cur_text, " ");
+            map_set(state, "text", cur_text);
+        }
+        return;
+    }
+
+    local n: int = utf8_length(node.text);
+    local i: int = 0;
+    while i < n {
+        local code: int = char_at(node.text, i);
+        local ch: str = slice(node.text, i, 1);
+
+        if in_entity {
+            cur_entity = concat(cur_entity, ch);
+            if cur_entity == "&lt;" {
+                cur_text = concat(cur_text, "<");
+                cur_entity = "";
+                in_entity = false;
+                in_ws = false;
+            } else if cur_entity == "&gt;" {
+                cur_text = concat(cur_text, ">");
+                cur_entity = "";
+                in_entity = false;
+                in_ws = false;
+            } else if code == 59 {
+                cur_text = concat(cur_text, cur_entity);
+                cur_entity = "";
+                in_entity = false;
+                in_ws = false;
+            }
+        } else {
+            if code == 38 {
+                cur_entity = ch;
+                in_entity = true;
+            } else if is_ws_code(code) {
+                if utf8_length(cur_text) > 0 && !in_ws {
+                    cur_text = concat(cur_text, " ");
+                }
+                in_ws = true;
+            } else {
+                cur_text = concat(cur_text, ch);
+                in_ws = false;
+            }
+        }
+        i++;
+    }
+
+    map_set(state, "text", cur_text);
+    map_set(state, "entity", cur_entity);
+    map_set(state, "in_entity", in_entity);
+    map_set(state, "in_ws", in_ws);
+}
+
+def extract_text(root: Node) -> str {
+    local state: map = map_new();
+    map_set(state, "text", "");
+    map_set(state, "entity", "");
+    map_set(state, "in_entity", false);
+    map_set(state, "in_ws", false);
+
+    visit_extract(root, state);
+    return trim_ws(map_get(state, "text"));
+}
